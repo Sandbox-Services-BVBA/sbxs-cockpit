@@ -2,6 +2,7 @@ import { canAccess } from "@/lib/session";
 import { NextRequest } from "next/server";
 import { getDb } from "@/lib/db";
 import { isMachineAuthorized, unauthorizedResponse } from "@/lib/api-auth";
+import { ensureHealthWeightTable, type WeightReading } from "@/lib/health-weight";
 
 export const dynamic = "force-dynamic";
 
@@ -9,6 +10,7 @@ export async function GET(request: NextRequest) {
   if (!canAccess(request)) return unauthorizedResponse();
 
   const db = getDb();
+  ensureHealthWeightTable(db);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS health_sobriety (
@@ -16,13 +18,6 @@ export async function GET(request: NextRequest) {
       start_date TEXT NOT NULL,
       label TEXT DEFAULT '',
       created_at DATETIME DEFAULT (datetime('now'))
-    );
-    CREATE TABLE IF NOT EXISTS health_weight (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      weight_kg REAL NOT NULL,
-      source TEXT DEFAULT 'manual',
-      recorded_at DATETIME NOT NULL,
-      UNIQUE(recorded_at)
     );
   `);
 
@@ -38,15 +33,15 @@ export async function GET(request: NextRequest) {
   const days = periodDays[period] || 60;
 
   const weights = db.prepare(`
-    SELECT weight_kg, source, recorded_at
+    SELECT weight_kg, body_fat_percent, source, recorded_at
     FROM health_weight
     WHERE recorded_at > datetime('now', ?)
     ORDER BY recorded_at ASC
-  `).all(`-${days} days`) as { weight_kg: number; source: string; recorded_at: string }[];
+  `).all(`-${days} days`) as WeightReading[];
 
   // Also get today's latest for the big number
   const todayWeight = db.prepare(`
-    SELECT weight_kg, recorded_at
+    SELECT weight_kg, body_fat_percent, recorded_at
     FROM health_weight
     WHERE date(recorded_at) = date('now')
     ORDER BY recorded_at DESC LIMIT 1
@@ -55,26 +50,28 @@ export async function GET(request: NextRequest) {
   // Total count for stats
   const totalCount = (db.prepare("SELECT COUNT(*) as c FROM health_weight").get() as { c: number }).c;
 
-  return Response.json({ sobriety, weights, todayWeight, totalCount, period });
+  const latestWeight = db.prepare(`SELECT weight_kg, body_fat_percent, source, recorded_at
+    FROM health_weight ORDER BY recorded_at DESC LIMIT 1`).get() as WeightReading | undefined;
+  const latestBodyFat = db.prepare(`SELECT body_fat_percent, source, recorded_at
+    FROM health_weight WHERE body_fat_percent > 0 AND body_fat_percent < 100
+    ORDER BY recorded_at DESC LIMIT 1`).get();
+
+  return Response.json({ sobriety, weights, todayWeight, latestWeight, latestBodyFat, totalCount, period }, {
+    headers: { "Cache-Control": "private, no-store" },
+  });
 }
 
 export async function POST(request: NextRequest) {
   if (!isMachineAuthorized(request)) return unauthorizedResponse();
 
   const db = getDb();
+  ensureHealthWeightTable(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS health_sobriety (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       start_date TEXT NOT NULL,
       label TEXT DEFAULT '',
       created_at DATETIME DEFAULT (datetime('now'))
-    );
-    CREATE TABLE IF NOT EXISTS health_weight (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      weight_kg REAL NOT NULL,
-      source TEXT DEFAULT 'manual',
-      recorded_at DATETIME NOT NULL,
-      UNIQUE(recorded_at)
     );
   `);
 

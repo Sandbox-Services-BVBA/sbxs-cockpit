@@ -42,7 +42,7 @@ const NOTES: Record<string, string> = {
   "home.ventilation": "MVHR flow and mode, with controls (live mode only)",
   "home.airco": "Air conditioning state and controls (live mode only)",
   "home.raw-metrics": "Every raw energy metric, unfiltered (live mode only)",
-  weight: "Fitbit weight trend",
+  weight: "Fitbit weight and estimated body-fat trends",
   btc: "Bitcoin price and holdings",
 };
 

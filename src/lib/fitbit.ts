@@ -1,5 +1,6 @@
 import { getDb } from "./db";
 import crypto from "crypto";
+import { ensureHealthWeightTable, upsertFitbitWeights, type FitbitWeightEntry } from "./health-weight";
 
 const FITBIT_CLIENT_ID = process.env.FITBIT_CLIENT_ID || "";
 const FITBIT_CLIENT_SECRET = process.env.FITBIT_CLIENT_SECRET || "";
@@ -16,14 +17,8 @@ function ensureTable() {
       user_id TEXT,
       updated_at DATETIME DEFAULT (datetime('now'))
     );
-    CREATE TABLE IF NOT EXISTS health_weight (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      weight_kg REAL NOT NULL,
-      source TEXT DEFAULT 'manual',
-      recorded_at DATETIME NOT NULL,
-      UNIQUE(recorded_at)
-    );
   `);
+  ensureHealthWeightTable(db);
   return db;
 }
 
@@ -129,45 +124,29 @@ async function refreshAccessToken(): Promise<string> {
   return data.access_token;
 }
 
-async function fetchWeightChunk(startDate: string, endDate: string) {
+async function fetchWeightChunk(startDate: string, endDate: string): Promise<FitbitWeightEntry[]> {
   const token = await refreshAccessToken();
 
   const res = await fetch(
     `https://api.fitbit.com/1/user/-/body/log/weight/date/${startDate}/${endDate}.json`,
-    { headers: { Authorization: `Bearer ${token}` } }
+    // Fitbit's default unit system is metric. en_US gives pounds, en_GB stones.
+    { headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal: AbortSignal.timeout(20000) }
   );
 
   if (!res.ok) {
     if (res.status === 429) {
-      // Rate limited -- wait and skip this chunk
-      console.log(`[Fitbit] Rate limited, skipping ${startDate} to ${endDate}`);
-      return [];
+      throw new Error("Fitbit rate limit reached. Retry after the hourly limit resets.");
     }
-    const text = await res.text();
-    throw new Error(`Fitbit weight fetch failed: ${res.status} ${text}`);
+    throw new Error(`Fitbit weight fetch failed: ${res.status}`);
   }
 
   const data = await res.json();
-  return data.weight || [];
+  if (!Array.isArray(data.weight)) throw new Error("Invalid Fitbit weight response");
+  return data.weight;
 }
 
-function upsertWeightEntries(entries: Array<{ date: string; time?: string; weight: number }>) {
-  const db = ensureTable();
-  let synced = 0;
-
-  const stmt = db.prepare(`
-    INSERT INTO health_weight (weight_kg, source, recorded_at)
-    VALUES (?, 'fitbit', ?)
-    ON CONFLICT(recorded_at) DO UPDATE SET weight_kg = excluded.weight_kg, source = 'fitbit'
-  `);
-
-  for (const entry of entries) {
-    const recordedAt = `${entry.date}T${entry.time || "00:00:00"}`;
-    stmt.run(entry.weight, recordedAt);
-    synced++;
-  }
-
-  return synced;
+function upsertWeightEntries(entries: FitbitWeightEntry[]) {
+  return upsertFitbitWeights(ensureTable(), entries);
 }
 
 /**
@@ -212,9 +191,10 @@ export async function backfillWeight(years = 5) {
  * Daily delta sync. Only fetches the last 7 days to catch
  * late-syncing Fitbit entries. Fast and lightweight.
  */
-export async function syncWeightDelta() {
+export async function syncWeightDelta(days = 7) {
+  if (!Number.isInteger(days) || days < 1 || days > 30) throw new Error("Sync days must be between 1 and 30");
   const endDate = new Date().toISOString().split("T")[0];
-  const startDate = new Date(Date.now() - 7 * 86400000).toISOString().split("T")[0];
+  const startDate = new Date(Date.now() - days * 86400000).toISOString().split("T")[0];
 
   const entries = await fetchWeightChunk(startDate, endDate);
   const synced = entries.length > 0 ? upsertWeightEntries(entries) : 0;
